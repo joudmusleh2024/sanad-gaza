@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DB = os.environ.get('SANAD_DB', str(ROOT / 'sanad.sqlite3'))
 ORIGIN = os.environ.get('SANAD_ORIGIN', 'http://127.0.0.1:8080')
 SECURE = ORIGIN.startswith('https://')
+REVIEW_CHECKS = ('guardian', 'need', 'duplicate')
+TASK_KINDS = ('case_followup', 'report_preparation', 'support_followup')
 ROLES = ('donor', 'reviewer', 'finance', 'admin', 'volunteer')
 
 @contextmanager
@@ -45,6 +47,8 @@ def init():
         CREATE TABLE IF NOT EXISTS cases(id TEXT PRIMARY KEY,owner TEXT REFERENCES users(id),age_band TEXT,need TEXT,status TEXT,reviewer TEXT,created INTEGER);
         CREATE TABLE IF NOT EXISTS volunteers(id TEXT PRIMARY KEY,owner TEXT REFERENCES users(id),skill TEXT,availability TEXT,status TEXT);
         CREATE TABLE IF NOT EXISTS allocations(id TEXT PRIMARY KEY,case_id TEXT REFERENCES cases(id),amount INTEGER,creator TEXT REFERENCES users(id),status TEXT,approver TEXT,created INTEGER);
+        CREATE TABLE IF NOT EXISTS case_reviews(case_id TEXT PRIMARY KEY REFERENCES cases(id),guardian INTEGER NOT NULL,need INTEGER NOT NULL,duplicate INTEGER NOT NULL,reason TEXT NOT NULL,created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,volunteer_id TEXT REFERENCES volunteers(id),kind TEXT NOT NULL,status TEXT NOT NULL,creator TEXT REFERENCES users(id),reviewer TEXT REFERENCES users(id),created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT,action TEXT,subject TEXT,created INTEGER);
         CREATE TABLE IF NOT EXISTS limits(bucket TEXT PRIMARY KEY,hits INTEGER,expires INTEGER);
         ''')
@@ -115,7 +119,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path.startswith('/api/'):
             return self.api('GET', path)
         # Never expose database, source, tests, dotfiles or directory listings.
-        allowed = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/styles.css': 'styles.css', '/hero.jpg': 'hero.jpg'}
+        allowed = {'/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/styles.css': 'styles.css', '/hero.jpg': 'hero.jpg', '/tour.js': 'tour.js'}
         if path not in allowed:
             return self.reply(404, {'error': 'not_found'})
         self.path = '/' + allowed[path]
@@ -165,7 +169,7 @@ class Handler(SimpleHTTPRequestHandler):
                 data = {}
             with database() as c:
                 if path == '/api/health' and method == 'GET':
-                    return self.reply(200, {'version': 2, 'payments_enabled': False, 'mode': 'pilot', 'beneficiary_data': 'pseudonymous-only'})
+                    return self.reply(200, {'version': 2, 'release': '2.1', 'payments_enabled': False, 'mode': 'pilot', 'beneficiary_data': 'pseudonymous-only'})
                 if path == '/api/transparency' and method == 'GET':
                     return self.reply(200, {'currency': 'USD', 'received_cents': 0, 'disbursed_cents': 0, 'verified_deliveries': 0, 'reports': [], 'payments_enabled': False})
                 if path in ('/api/register', '/api/login') and method == 'POST':
@@ -222,9 +226,9 @@ class Handler(SimpleHTTPRequestHandler):
                 elif path == '/api/cases':
                     if method == 'GET':
                         if s['role'] in ('reviewer', 'admin', 'finance'):
-                            rows = c.execute('SELECT id,age_band,need,status,created FROM cases ORDER BY created DESC')
+                            rows = c.execute('SELECT id,age_band,need,status,created,EXISTS(SELECT 1 FROM case_reviews r WHERE r.case_id=cases.id ) AS review_ready FROM cases ORDER BY created DESC')
                         else:
-                            rows = c.execute('SELECT id,age_band,need,status,created FROM cases WHERE owner=?', (actor,))
+                            rows = c.execute('SELECT id,age_band,need,status,created,EXISTS(SELECT 1 FROM case_reviews r WHERE r.case_id=cases.id ) AS review_ready FROM cases WHERE owner=?', (actor,))
                         return self.reply(200, {'items': [dict(r) for r in rows]})
                     if data.get('consent') is not True:
                         raise Problem(400, 'consent_required')
@@ -234,6 +238,17 @@ class Handler(SimpleHTTPRequestHandler):
                     item_id = uid('CASE')
                     c.execute('INSERT INTO cases VALUES(?,?,?,?,?,?,?)', (item_id, actor, text_field(data, 'age_band', ['0-5', '6-12', '13-17']), text_field(data, 'need', ['basic', 'education', 'health']), 'pending', None, int(time.time())))
                     audit(c, actor, 'case_submitted', item_id)
+                elif path == '/api/cases/reopen' and method == 'POST':
+                    if s['role'] != 'admin':
+                        raise Problem(403, 'role_denied')
+                    item_id = text_field(data, 'id')
+                    case = c.execute('SELECT * FROM cases WHERE id=?', (item_id,)).fetchone()
+                    if not case:
+                        raise Problem(404, 'not_found')
+                    if case['status'] not in ('eligible', 'rejected') or c.execute('SELECT 1 FROM case_reviews WHERE case_id=?', (item_id,)).fetchone():
+                        raise Problem(409, 'review_upgrade_not_required')
+                    c.execute('UPDATE cases SET status=?,reviewer=NULL WHERE id=?', ('pending', item_id))
+                    audit(c, actor, 'legacy_case_reopened_for_checklist', item_id)
                 elif path == '/api/cases/review' and method == 'POST':
                     if s['role'] not in ('reviewer', 'admin'):
                         raise Problem(403, 'role_denied')
@@ -246,6 +261,15 @@ class Handler(SimpleHTTPRequestHandler):
                     if case['status'] != 'pending':
                         raise Problem(409, 'already_reviewed')
                     status = text_field(data, 'status', ['eligible', 'rejected'])
+                    checks = data.get('checks')
+                    if not isinstance(checks, dict) or set(checks) != set(REVIEW_CHECKS) or any(type(v) is not bool for v in checks.values()):
+                        raise Problem(400, 'review_checks_required')
+                    reason = text_field(data, 'reason', ['criteria_met', 'missing_evidence', 'outside_scope'])
+                    if status == 'eligible' and (not all(checks.values()) or reason != 'criteria_met'):
+                        raise Problem(400, 'incomplete_review')
+                    if status == 'rejected' and reason == 'criteria_met':
+                        raise Problem(400, 'invalid_review_reason')
+                    c.execute('INSERT INTO case_reviews VALUES(?,?,?,?,?,?)', (item_id, int(checks['guardian']), int(checks['need']), int(checks['duplicate']), reason, int(time.time())))
                     c.execute('UPDATE cases SET status=?,reviewer=? WHERE id=?', (status, actor, item_id))
                     audit(c, actor, 'pilot_case_' + status, item_id)
                 elif path == '/api/volunteers':
@@ -269,13 +293,53 @@ class Handler(SimpleHTTPRequestHandler):
                         raise Problem(404, 'not_found')
                     c.execute('UPDATE volunteers SET status=? WHERE id=?', (status, item_id))
                     audit(c, actor, 'volunteer_' + status, item_id)
+                elif path == '/api/tasks':
+                    if method == 'GET':
+                        if s['role'] == 'admin':
+                            rows = c.execute('SELECT id,volunteer_id,kind,status,creator,created FROM tasks ORDER BY created DESC')
+                        else:
+                            rows = c.execute('SELECT t.id,t.volunteer_id,t.kind,t.status,t.created FROM tasks t JOIN volunteers v ON v.id=t.volunteer_id WHERE v.owner=? ORDER BY t.created DESC', (actor,))
+                        return self.reply(200, {'items': [dict(r) for r in rows]})
+                    if s['role'] != 'admin':
+                        raise Problem(403, 'role_denied')
+                    volunteer_id = text_field(data, 'volunteer_id')
+                    volunteer = c.execute('SELECT * FROM volunteers WHERE id=? AND status=?', (volunteer_id, 'active')).fetchone()
+                    if not volunteer:
+                        raise Problem(409, 'active_volunteer_required')
+                    if volunteer['owner'] == actor:
+                        raise Problem(403, 'self_assignment_denied')
+                    item_id = uid('TASK')
+                    c.execute('INSERT INTO tasks VALUES(?,?,?,?,?,?,?)', (item_id, volunteer_id, text_field(data, 'kind', TASK_KINDS), 'assigned', actor, None, int(time.time())))
+                    audit(c, actor, 'task_assigned', item_id)
+                elif path in ('/api/tasks/submit', '/api/tasks/review') and method == 'POST':
+                    item_id = text_field(data, 'id')
+                    task = c.execute('SELECT t.*,v.owner,v.status AS volunteer_status FROM tasks t JOIN volunteers v ON v.id=t.volunteer_id WHERE t.id=?', (item_id,)).fetchone()
+                    if not task:
+                        raise Problem(404, 'not_found')
+                    if path.endswith('/submit'):
+                        if task['owner'] != actor:
+                            raise Problem(404, 'not_found')
+                        if task['volunteer_status'] != 'active':
+                            raise Problem(409, 'active_volunteer_required')
+                        if task['status'] != 'assigned':
+                            raise Problem(409, 'invalid_task_transition')
+                        c.execute('UPDATE tasks SET status=? WHERE id=?', ('submitted', item_id))
+                        audit(c, actor, 'task_submitted', item_id)
+                    else:
+                        if s['role'] != 'admin' or task['owner'] == actor:
+                            raise Problem(403, 'role_denied')
+                        if task['status'] != 'submitted':
+                            raise Problem(409, 'invalid_task_transition')
+                        status = text_field(data, 'status', ['completed', 'assigned'])
+                        c.execute('UPDATE tasks SET status=?,reviewer=? WHERE id=?', (status, actor, item_id))
+                        audit(c, actor, 'task_' + ('completed' if status == 'completed' else 'returned'), item_id)
                 elif path == '/api/allocations':
                     if s['role'] not in ('finance', 'admin'):
                         raise Problem(403, 'role_denied')
                     if method == 'GET':
                         return self.reply(200, {'items': [dict(r) for r in c.execute('SELECT * FROM allocations')]})
                     case_id = text_field(data, 'case_id')
-                    case = c.execute('SELECT * FROM cases WHERE id=? AND status=?', (case_id, 'eligible')).fetchone()
+                    case = c.execute("SELECT cases.* FROM cases JOIN case_reviews r ON r.case_id=cases.id WHERE cases.id=? AND cases.status=? AND r.reason='criteria_met' AND r.guardian=1 AND r.need=1 AND r.duplicate=1", (case_id, 'eligible')).fetchone()
                     if not case:
                         raise Problem(409, 'eligible_case_required')
                     item_id = uid('PLAN')
