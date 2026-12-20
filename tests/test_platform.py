@@ -67,6 +67,10 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         return cookie.split(';')[0], body['csrf']
 
+    def setUp(self):
+        with server.database() as c:
+            c.execute('DELETE FROM limits')
+
     def test_01_donor_isolation_and_no_payments(self):
         a, b = self.register(), self.register()
         status, me, _ = self.request('/api/me', account=a)
@@ -96,7 +100,7 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request('/api/cases', {**data, 'name': 'NOT ALLOWED'}, donor)[0], 400)
         case = self.request('/api/cases', data, donor)[1]['id']
         self.assertEqual(self.request('/api/cases/review', {'id': case, 'status': 'eligible'}, donor)[0], 403)
-        self.assertEqual(self.request('/api/cases/review', {'id': case, 'status': 'eligible'}, reviewer)[0], 200)
+        self.assertEqual(self.request('/api/cases/review', {'id': case, 'status': 'eligible', 'checks': {'guardian': True, 'need': True, 'duplicate': True}, 'reason': 'criteria_met'}, reviewer)[0], 200)
         self.assertEqual(self.request('/api/cases/review', {'id': case, 'status': 'rejected'}, reviewer)[0], 409)
         plan = self.request('/api/allocations', {'case_id': case, 'amount_cents': 6000}, finance)[1]['id']
         self.assertEqual(self.request('/api/allocations/approve', {'id': plan}, finance)[0], 403)
@@ -135,6 +139,50 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.request('/api/me', account=account)[1]['role'], 'donor')
         self.assertIn('HttpOnly', cookie)
         self.assertIn('SameSite=Strict', cookie)
+
+    def test_07_review_requires_complete_checklist_and_preserves_legacy(self):
+        donor, reviewer, finance, admin = self.register(), self.role('reviewer'), self.role('finance'), self.role('admin')
+        case = self.request('/api/cases', {'age_band': '6-12', 'need': 'basic', 'consent': True}, donor)[1]['id']
+        data = {'id': case, 'status': 'eligible', 'reason': 'criteria_met', 'checks': {'guardian': True, 'need': True, 'duplicate': True}}
+        self.assertEqual(self.request('/api/cases/review', {'id': case, 'status': 'eligible'}, reviewer)[0], 400)
+        self.assertEqual(self.request('/api/cases/review', {**data, 'checks': {**data['checks'], 'duplicate': False}}, reviewer)[0], 400)
+        self.assertEqual(self.request('/api/cases/review', {**data, 'checks': {**data['checks'], 'guardian': 1}}, reviewer)[0], 400)
+        self.assertEqual(self.request('/api/cases/review', {**data, 'reason': 'missing_evidence'}, reviewer)[0], 400)
+        self.assertEqual(self.request('/api/cases', account=donor)[1]['items'][0]['status'], 'pending')
+        # Upgrading an old DB keeps data, but old approvals without a checklist cannot fund new plans.
+        with server.database() as c:
+            c.execute('UPDATE cases SET status=? WHERE id=?', ('eligible', case))
+        server.init()
+        self.assertEqual(self.request('/api/allocations', {'case_id': case, 'amount_cents': 6000}, finance)[0], 409)
+        self.assertEqual(self.request('/api/cases/reopen', {'id': case}, donor)[0], 403)
+        self.assertEqual(self.request('/api/cases/reopen', {'id': case}, admin)[0], 200)
+        self.assertEqual(self.request('/api/cases/review', data, reviewer)[0], 200)
+        self.assertEqual(self.request('/api/cases', account=donor)[1]['items'][0]['review_ready'], 1)
+        self.assertEqual(self.request('/api/cases/reopen', {'id': case}, admin)[0], 409)
+        self.assertEqual(self.request('/api/allocations', {'case_id': case, 'amount_cents': 6000}, finance)[0], 200)
+
+    def test_08_volunteer_tasks_isolation_transitions_and_review(self):
+        donor, other, admin = self.register(), self.register(), self.role('admin')
+        vol = self.request('/api/volunteers', {'skill': 'reports', 'availability': 'weekly'}, donor)[1]['id']
+        data = {'volunteer_id': vol, 'kind': 'report_preparation'}
+        self.assertEqual(self.request('/api/tasks', data, donor)[0], 403)
+        self.assertEqual(self.request('/api/tasks', data, admin)[0], 409)
+        self.request('/api/volunteers/assign', {'id': vol, 'status': 'active'}, admin)
+        task = self.request('/api/tasks', data, admin)[1]['id']
+        self.assertEqual(self.request('/api/tasks', account=other)[1]['items'], [])
+        self.assertEqual(self.request('/api/tasks/submit', {'id': task}, other)[0], 404)
+        self.assertEqual(self.request('/api/tasks/review', {'id': task, 'status': 'completed'}, admin)[0], 409)
+        self.request('/api/volunteers/assign', {'id': vol, 'status': 'paused'}, admin)
+        self.assertEqual(self.request('/api/tasks/submit', {'id': task}, donor)[0], 409)
+        self.request('/api/volunteers/assign', {'id': vol, 'status': 'active'}, admin)
+        self.assertEqual(self.request('/api/tasks/submit', {'id': task}, donor)[0], 200)
+        self.assertEqual(self.request('/api/tasks/review', {'id': task, 'status': 'completed'}, donor)[0], 403)
+        self.assertEqual(self.request('/api/tasks/review', {'id': task, 'status': 'assigned'}, admin)[0], 200)
+        self.request('/api/tasks/submit', {'id': task}, donor)
+        self.assertEqual(self.request('/api/tasks/review', {'id': task, 'status': 'completed'}, admin)[0], 200)
+        self.assertEqual(self.request('/api/tasks/review', {'id': task, 'status': 'completed'}, admin)[0], 409)
+        self.assertEqual(self.request('/api/tasks', account=donor)[1]['items'][0]['status'], 'completed')
+        self.assertEqual(self.request('/api/transparency')[1]['disbursed_cents'], 0)
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

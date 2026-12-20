@@ -1,0 +1,16 @@
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const context={};vm.createContext(context);vm.runInContext(fs.readFileSync('tour.js','utf8')+'\nglobalThis.tour=SanadTour;',context);
+const {initial,transition}=context.tour;const checks={guardian:true,need:true,duplicate:true};let state=initial();
+assert.throws(()=>transition(state,'review','reviewer',checks),/wrong_step/);
+assert.throws(()=>transition(state,'start','finance'),/wrong_role/);
+let started=transition(state,'start','volunteer');assert.equal(state.caseStatus,'new');state=started;
+assert.throws(()=>transition(state,'review','reviewer',{...checks,need:false}),/incomplete_review/);assert.equal(state.events.length,1);
+state=transition(state,'review','reviewer',checks);state=transition(state,'plan','finance');
+assert.throws(()=>transition(state,'approve','finance'),/self_approval/);assert.equal(state.planStatus,'pending');
+state=transition(state,'approve','director');state=transition(state,'assign','director');
+assert.throws(()=>transition(state,'complete','director'),/wrong_step/);
+state=transition(state,'submit','volunteer');state=transition(state,'complete','director');
+assert.equal(state.events.length,7);assert.equal(state.taskStatus,'completed');assert.equal(state.planStatus,'approved_unfunded');
+assert.throws(()=>transition(state,'complete','director'),/wrong_step/);assert.equal(initial().events.length,0);
+const source=fs.readFileSync('tour.js','utf8');assert.equal(/\bfetch\s*\(/.test(source),false);assert.equal(/localStorage/.test(source),false);
+console.log('Tour lifecycle, independent approval, invalid order, incomplete review, reset, and in-memory isolation passed.');
