@@ -7,3 +7,8 @@
 .saved-link{display:inline-block;color:var(--green);font-size:12px;border-bottom:1px solid #b8c8ab;margin-top:10px;padding-bottom:2px}
 
 .team-link{border-inline-start:1px solid #c5d0bf;padding-inline-start:16px;font-weight:bold;color:var(--green);white-space:nowrap}@media(min-width:761px) and (max-width:1050px){.nav{flex-wrap:wrap;padding-block:12px;gap:12px}.nav nav{order:3;width:100%;justify-content:center}.nav-actions{margin-inline-start:auto}}@media(max-width:760px){.nav nav{flex-wrap:wrap;row-gap:10px}.nav nav .team-link{margin-inline-start:auto;border:1px solid #bdcbb5;border-radius:5px;padding:3px 9px;font-size:11px}}
+
+/* Team entry explains responsibility; account permissions come from the server. */
+[hidden]{display:none!important}.team-lead{font-size:20px;font-weight:bold;color:var(--green);margin-top:0}.team-roles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:24px 0}.team-roles article{padding:20px;background:white;border:1px solid var(--line);border-radius:8px}.team-roles h3{font-size:18px;margin:0 0 8px}.team-roles p{font-size:13px;margin:0}.team-roles+.info-box p{margin-bottom:0}#workspace:empty{padding:0;min-height:0}@media(max-width:600px){.team-roles{grid-template-columns:1fr}.team-lead{font-size:18px}}
+
+.workspace-grid.single-column{grid-template-columns:1fr}
